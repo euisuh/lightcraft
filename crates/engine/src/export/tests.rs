@@ -1882,7 +1882,7 @@ fn lanes_batch(
         seen.push((i, name.to_string()));
         i < cancel_at
     };
-    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, Disk::with_exists(&|_| false), stop_on_error), &mut progress, lanes);
+    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, Disk::with_exists(&|_| false), stop_on_error), &mut progress, lanes, crate::memory::export_gate());
     (files, written, seen)
 }
 
@@ -1960,6 +1960,55 @@ fn side_by_side_batches_match_one_at_a_time() {
     assert_eq!((w.len(), sn.len()), (2, 3), "photos past the cancel are never written");
 }
 
+#[test]
+fn lanes_keep_working_after_completed_exports_fill_the_gate() {
+    use std::sync::{Arc, Barrier, atomic::{AtomicUsize, Ordering}, mpsc};
+    use std::time::Duration;
+    let dir = crate::tests_xmp::temp_dir("export-lane-memory");
+    let source = dir.join("camera.dng");
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    std::fs::write(&source, &bytes).unwrap();
+    let mut session = crate::Session::new().with_fs();
+    session.execute("library.import", &json!({"paths": [source]})).unwrap();
+    let id = session.catalog.photos().next().unwrap().id;
+    let (tx, rx) = mpsc::channel();
+    let starts = AtomicUsize::new(0);
+    let first_pair = Barrier::new(2);
+    session.media.file_bytes = Some(Arc::new(move |_| {
+        let start = starts.fetch_add(1, Ordering::Relaxed);
+        if start < 2 {
+            first_pair.wait();
+        }
+        tx.send(std::thread::current().id()).unwrap();
+        Ok(bytes.clone())
+    }));
+    let o = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let mut items = prepare_batch(&mut session, &[id; 8], &o).unwrap();
+    for item in &mut items {
+        item.weight = 1;
+    }
+    let gate = crate::memory::WorkGate::new(2);
+    let to = Destination { dir: "out".into(), exact: None };
+    let mut threads = std::collections::HashSet::new();
+    let files = run_batch_with(
+        items,
+        &mut Placer::new(&o, &to, &mut |_, _| Ok(()), Disk::with_exists(&|_| false), true),
+        &mut |placed, _| {
+            if placed % 2 == 0 {
+                for _ in 0..2 {
+                    threads.insert(rx.recv_timeout(Duration::from_secs(5)).expect("worker stopped while permits were held"));
+                }
+            }
+            true
+        },
+        4,
+        &gate,
+    ).unwrap();
+    assert_eq!(files.len(), 8);
+    assert!(threads.len() > 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // A panic in `progress` while lanes run must end the batch (the lanes stop waiting), not hang it
 #[test]
 fn a_panic_in_progress_does_not_hang_the_lanes() {
@@ -1978,7 +2027,7 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
             true
         };
         let r = crate::guard::catch("test batch", || {
-            run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut progress, 2)
+            run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut progress, 2, crate::memory::export_gate())
         });
         tx.send(r.and_then(|r| r)).ok();
     });

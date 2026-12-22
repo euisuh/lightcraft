@@ -745,6 +745,61 @@ fn original_above_the_memory_budget_reaches_the_streaming_writer() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn overwrite_group_restores_the_previous_image_when_sidecar_cannot_be_published() {
+    use crate::export::{ExportData, write_export_group};
+    let dir = temp_dir("overwrite-export-rollback");
+    let image = dir.join("photo.jpg");
+    let sidecar = dir.join("photo.xmp");
+    std::fs::write(&image, b"previous image").unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    let paths = [image.to_string_lossy().into_owned(), sidecar.to_string_lossy().into_owned()];
+    let data = [ExportData::Bytes(b"new image"), ExportData::Bytes(b"new XMP")];
+    assert!(write_export_group(&paths, &data, true).is_err());
+    assert_eq!(std::fs::read(&image).unwrap(), b"previous image");
+    assert!(sidecar.is_dir());
+    assert_eq!(dir.read_dir().unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn create_new_group_removes_the_new_image_when_the_sidecar_exists() {
+    use crate::export::{ExportData, write_export_group};
+    let dir = temp_dir("create-new-export-rollback");
+    let image = dir.join("photo.jpg");
+    let sidecar = dir.join("photo.xmp");
+    std::fs::write(&sidecar, b"previous XMP").unwrap();
+    let paths = [image.to_string_lossy().into_owned(), sidecar.to_string_lossy().into_owned()];
+    let data = [ExportData::Bytes(b"new image"), ExportData::Bytes(b"new XMP")];
+    assert_eq!(write_export_group(&paths, &data, false).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(!image.exists());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"previous XMP");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_oversized_dng_fails_only_its_own_export() {
+    use crate::export::{Destination, Disk, prepare_batch, run_batch};
+    let dir = temp_dir("oversized-dng-export");
+    let big = dir.join("Large.dng");
+    let small = dir.join("Small.dng");
+    let raw = synthetic_dng_with(None, Default::default());
+    std::fs::write(&big, &raw).unwrap();
+    std::fs::write(&small, raw).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [big, small]})).unwrap();
+    let id = |name| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let ids = [id("Large.dng"), id("Small.dng")];
+    std::fs::OpenOptions::new().write(true).open(&big).unwrap().set_len(crate::read_file::MAX_MEDIA_BYTES + 1).unwrap();
+    let o = ExportOptions { format: ExportFormat::Dng, ..Default::default() };
+    let items = prepare_batch(&mut s, &ids, &o).unwrap();
+    let to = Destination { dir: dir.join("out").to_string_lossy().into_owned(), exact: None };
+    let batch = run_batch(items, &o, &to, &mut crate::export::write_file, Disk::native_writer(), false, &mut |_, _| true).unwrap();
+    assert!(batch[0]["error"].as_str().unwrap().contains("input limit"));
+    assert!(std::path::Path::new(batch[1]["path"].as_str().unwrap()).is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Issue #93: exporting into the photo's own folder as `{name}` with "Overwrite" replaced the
 /// original with the re-encoded render. It is refused now, whatever the policy or exact path.
 #[test]

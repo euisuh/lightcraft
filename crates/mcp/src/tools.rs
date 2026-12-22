@@ -654,7 +654,8 @@ fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, Stri
 
 /// Make `args.id` (if any) the active photo.
 fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
-    if let Some(id) = args.get("id").and_then(Value::as_u64) {
+    if let Some(id) = args.get("id") {
+        let id = id.as_u64().ok_or("photo `id` must be a non-negative integer")?;
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
     }
     Ok(())
@@ -774,8 +775,11 @@ fn render_photo(b: &mut dyn Backend, args: &Value) -> ToolResult {
         Err(e) => return ToolResult::error(e),
     };
     let size = args.get("size").and_then(Value::as_u64).unwrap_or(1024).clamp(16, 4096);
-    let id = match args.get("id").and_then(Value::as_u64) {
-        Some(id) => Some(id),
+    let id = match args.get("id") {
+        Some(id) => match id.as_u64() {
+            Some(id) => Some(id),
+            None => return ToolResult::error("photo `id` must be a non-negative integer"),
+        },
         None => match exec(b, "library.state", json!({})) {
             Ok(s) => s["selection"]["active"].as_u64().or(s["selection"]["ids"][0].as_u64()),
             Err(e) => return ToolResult::error(e),

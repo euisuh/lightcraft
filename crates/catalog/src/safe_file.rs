@@ -338,6 +338,52 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
     replace_with(path, false, false, fill)
 }
 
+/// A complete temporary file that can be renamed over its destination.
+pub struct StagedWrite {
+    path: PathBuf,
+    file: File,
+}
+
+impl StagedWrite {
+    pub fn new(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<Self> {
+        let (path, _, file) = write_temp(path, false, false, fill)?;
+        Ok(Self { path, file })
+    }
+
+    pub fn publish(&self, path: &Path) -> io::Result<()> {
+        fs::rename(&self.path, path)
+    }
+
+    pub fn names_published_file(&self, path: &Path) -> bool {
+        names_handle(path, &self.file)
+    }
+
+    /// Move the old file to a reserved sibling path for possible restoration.
+    pub fn backup(path: &Path) -> io::Result<Option<PathBuf>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => return Err(io::Error::new(io::ErrorKind::IsADirectory, path.display().to_string())),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let (backup, file) = create_temp(path, false)?;
+        drop(file);
+        if let Err(error) = fs::rename(path, &backup) {
+            let _ = fs::remove_file(&backup);
+            return Err(error);
+        }
+        Ok(Some(backup))
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if names_handle(&self.path, &self.file) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;

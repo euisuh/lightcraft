@@ -70,7 +70,8 @@ struct RenderWork {
     /// The HDR rendition of a gain map JPEG (`job` renders its SDR base).
     hdr_job: Option<crate::media::RenderJob>,
     meta: Option<Metadata>,
-    opts: ExportOptions,
+    opts: std::sync::Arc<ExportOptions>,
+    watermark_photo: Option<std::sync::Arc<lightcraft_catalog::Photo>>,
     /// The location is removed because the saved locations aren't all known: why (as in [`Work::File`]).
     locations_unknown: Option<&'static str>,
 }
@@ -223,6 +224,15 @@ fn album_warning(
     Some(w.to_string())
 }
 
+// At most four immutable option sets per batch. Tagged watermarks expand under the render permit.
+type SharedOptions = [std::sync::Arc<ExportOptions>; 4];
+
+fn shared_options(o: &ExportOptions) -> SharedOptions {
+    std::array::from_fn(|i| {
+        std::sync::Arc::new(ExportOptions { hdr: o.hdr && i & 1 == 0, remove_location: o.remove_location || i & 2 != 0, ..o.clone() })
+    })
+}
+
 /// Set up the export of photo `id` at 1-based position `seq` of a batch. (For a whole batch use
 /// [`prepare_batch`]: it looks at the library's originals once.)
 pub fn prepare_export(
@@ -233,7 +243,7 @@ pub fn prepare_export(
 ) -> Result<PreparedExport, String> {
     let guard = std::sync::Arc::new(session.original_guard());
     let album_name = export_album_name(session);
-    prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
+    prepare_guarded(session, id, &shared_options(o), seq, guard, None, album_name.as_deref())
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
@@ -242,45 +252,44 @@ pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::Ph
     // the whole batch goes to one dated folder: the time is read once
     let now = super::place::local_now();
     let album_name = export_album_name(session);
-    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, o, i + 1, guard.clone(), now, album_name.as_deref())).collect()
+    let options = shared_options(o);
+    ids.iter().enumerate().map(|(i, id)| prepare_guarded(session, *id, &options, i + 1, guard.clone(), now, album_name.as_deref())).collect()
 }
 
 fn prepare_guarded(
     session: &mut crate::Session,
     id: lightcraft_catalog::PhotoId,
-    o: &ExportOptions,
+    options: &SharedOptions,
     seq: usize,
     guard: std::sync::Arc<crate::originals::OriginalGuard>,
     now: Option<chrono::NaiveDateTime>,
     album: Option<&str>,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
+    let o = &options[0];
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
     let subfolder = o.subfolder_for(p, seq, album, now);
-    // HDR output only for photos edited in HDR; the rest of the batch exports as usual
-    let sdr_opts;
-    let o = if o.hdr && !p.develop.hdr.enabled {
-        sdr_opts = ExportOptions { hdr: false, ..o.clone() };
-        &sdr_opts
-    } else {
-        o
-    };
     // a photo inside a private saved location is exported without its location, as if "Remove
     // location info" were on for it (LRC-MAP-LOCATIONS, from PR #906); every photo with a position
     // is, while the saved locations may be missing some (which locations are private isn't known;
     // a photo without a position is inside none of them either way). A locations.json that could be
     // read whole but not set aside is blocked, yet loses no location: only an incomplete list counts.
-    let private_opts;
     let unknown = session.map.locations.is_incomplete() && lightcraft_catalog::rules::valid_gps(p.meta.gps).is_some();
     // a blocked file can't be kept as it is (map.locations.confirm refuses it): it is read again on reopening
     let locations_unknown =
         (!o.remove_location && unknown).then_some(if session.locations_writable().is_err() { LOCATIONS_UNREADABLE } else { LOCATIONS_INCOMPLETE });
-    let o = if !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some()) {
-        private_opts = ExportOptions { remove_location: true, ..o.clone() };
-        &private_opts
-    } else {
-        o
+    let private = !o.remove_location && (unknown || session.map.locations.private_at(p.meta.gps).is_some());
+    let sdr = o.hdr && !p.develop.hdr.enabled;
+    let o = &options[usize::from(sdr) + 2 * usize::from(private)];
+    let failed = |error| PreparedExport {
+        photo: id,
+        file_name: file_name.clone(),
+        source_dir: source_dir.clone(),
+        subfolder: subfolder.clone(),
+        work: Work::Failed(error),
+        guard: guard.clone(),
+        weight: 0,
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
@@ -289,10 +298,7 @@ fn prepare_guarded(
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
         let meta = export_metadata(p, &session.catalog, o);
-        let mut opts = o.clone();
-        if let Some(wm) = &mut opts.watermark {
-            wm.expand_text(p, opts.rights.as_deref());
-        }
+        let watermark_photo = o.watermark.as_ref().is_some_and(|wm| wm.uses_photo_tags()).then(|| p.clone());
         let gain_map = o.hdr_output() && o.format == ExportFormat::Jpeg;
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
@@ -310,7 +316,7 @@ fn prepare_guarded(
         } else {
             None
         };
-        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts, locations_unknown })), weight)
+        (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts: o.clone(), watermark_photo, locations_unknown })), weight)
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -325,15 +331,7 @@ fn prepare_guarded(
             match std::fs::metadata(path) {
                 Ok(meta) => meta.len(),
                 Err(error) => {
-                    return Ok(PreparedExport {
-                        photo: id,
-                        file_name,
-                        source_dir,
-                        subfolder,
-                        work: Work::Failed(format!("{path}: {error}")),
-                        guard,
-                        weight: 0,
-                    });
+                    return Ok(failed(format!("{path}: {error}")));
                 }
             }
         };
@@ -341,14 +339,14 @@ fn prepare_guarded(
         let max_bytes = if dng.is_some() {
             let out = if o.resize.is_some() { output_size(p, o) } else { (p.width as usize, p.height as usize) };
             if let Some(why) = too_big_for_memory(out, full_px, weight, crate::memory::total_ram()) {
-                return Err(format!("{path}: {why}"));
+                return Ok(failed(format!("{path}: {why}")));
             }
             crate::read_file::MAX_MEDIA_BYTES
         } else {
             crate::read_file::MAX_MEDIA_BYTES.min(crate::memory::budget() as u64)
         };
         if dng.is_some() && file_size > max_bytes {
-            return Err(format!("{path}: {file_size} bytes exceeds the export input limit ({max_bytes} bytes)"));
+            return Ok(failed(format!("{path}: {file_size} bytes exceeds the export input limit ({max_bytes} bytes)")));
         }
         let work = Work::File {
             path: path.clone(),
@@ -446,6 +444,17 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
     lightcraft_pipeline::spots::snapshot_bytes(&s.spots, &frame, out.0, out.1, frame.px_per_long(out.0))
 }
 
+impl RenderWork {
+    fn apply_watermark(opts: &mut std::sync::Arc<ExportOptions>, photo: Option<std::sync::Arc<lightcraft_catalog::Photo>>) {
+        if let Some(photo) = photo {
+            let opts = std::sync::Arc::make_mut(opts);
+            if let Some(wm) = &mut opts.watermark {
+                wm.expand_text(&photo, opts.rights.as_deref());
+            }
+        }
+    }
+}
+
 impl PreparedExport {
     /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
     /// leaves the renderer. Run on a worker under the same memory limit as a file export.
@@ -475,12 +484,13 @@ impl PreparedExport {
 
     fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
         let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
-        let RenderWork { job, opts, .. } = *work;
+        let RenderWork { job, mut opts, watermark_photo, .. } = *work;
         if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
             return Err("the clipboard needs an 8-bit sRGB photo".into());
         }
         let Some(_held) = crate::memory::export_gate().acquire_unless(self.weight, cancel) else { return Ok(None) };
         crate::guard::catch("preparing a photo for the clipboard", || {
+            RenderWork::apply_watermark(&mut opts, watermark_photo);
             let logo = opts
                 .watermark
                 .as_ref()
@@ -503,7 +513,9 @@ impl PreparedExport {
     }
 
     pub(super) fn run_for_batch(self, stream: bool) -> Result<BatchOutput, String> {
-        if stream && let Work::File { path, read: None, max_bytes, packet, dng: None, size, remove_location: false, .. } = self.work {
+        if stream
+            && let Work::File { path, read: None, max_bytes, packet, dng: None, size, remove_location: false, locations_unknown, .. } = self.work
+        {
             return Ok((
                 Exported {
                     file_name: self.file_name,
@@ -512,7 +524,7 @@ impl PreparedExport {
                     height: size.1,
                     sidecars: vec![("xmp", packet.into_bytes())],
                     gpu_fallback: None,
-                    location_removed: None,
+                    location_removed: locations_unknown.map(str::to_string),
                     limit_quality: None,
                 },
                 Some((path, max_bytes)),
@@ -526,7 +538,8 @@ impl PreparedExport {
         match self.work {
             Work::Failed(error) => Err(error),
             Work::Render(w) => {
-                let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
+                let RenderWork { job, hdr_job, meta, mut opts, watermark_photo, locations_unknown } = *w;
+                RenderWork::apply_watermark(&mut opts, watermark_photo);
                 let result = job.run();
                 let r = result.rendered?;
                 let gpu_fallback = result.gpu_fallback;

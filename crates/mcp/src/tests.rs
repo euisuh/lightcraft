@@ -647,6 +647,22 @@ fn select_photos_rejects_unknown_ids_and_keeps_the_active_photo() {
 }
 
 #[test]
+fn negative_photo_id_never_edits_or_renders_the_active_photo() {
+    let mut backend = Headless::demo();
+    let active = backend.session.active().unwrap();
+    let before = backend.session.develop_of(active).unwrap().light.exposure;
+    for (tool, args) in [
+        ("set_develop", json!({"id": -1, "values": {"light.exposure": before + 1.0}})),
+        ("render_photo", json!({"id": -1})),
+    ] {
+        let result = call_tool(&mut backend, tool, &args);
+        assert!(result.is_error, "{result:?}");
+        assert!(result.content[0]["text"].as_str().unwrap().contains("non-negative integer"));
+    }
+    assert_eq!(backend.session.develop_of(active).unwrap().light.exposure, before);
+}
+
+#[test]
 fn core_tools_have_hints_and_reject_unknown_keys() {
     for compact in [false, true] {
         let mut s = server().with_command_tools(!compact);

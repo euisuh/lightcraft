@@ -113,9 +113,65 @@ impl<'a> Disk<'a> {
     }
 }
 
-/// Publish a native export group. On create-new failure, remove only files this attempt created.
+/// Publish a native export group, restoring previous files if publication fails.
 pub fn write_export_group(files: &[String], data: &[ExportData<'_>], replace: bool) -> io::Result<()> {
-    use lightcraft_catalog::safe_file::names_handle;
+    use lightcraft_catalog::safe_file::{StagedWrite, names_handle};
+    if files.len() != data.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "export paths and contents differ in count"));
+    }
+    if replace && files.len() > 1 {
+        let staged = files
+            .iter()
+            .map(Path::new)
+            .zip(data)
+            .map(|(path, data)| {
+                create_parent(path)?;
+                Ok((path, StagedWrite::new(path, &mut |out| data.write_to(out))?))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        // Serialize group publication within this process. Keep backups if restoring fails.
+        static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _publish = PUBLISH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changes = Vec::with_capacity(staged.len());
+        for (path, stage) in &staged {
+            let publish = (|| {
+                let backup = StagedWrite::backup(path)?;
+                let result = stage.publish(path);
+                changes.push((*path, stage, backup, result.is_ok()));
+                result
+            })();
+            if let Err(error) = publish {
+                let mut rollback_errors = Vec::new();
+                for (path, stage, backup, published) in changes.into_iter().rev() {
+                    let result = if published && !stage.names_published_file(path) {
+                        Err(io::Error::other("destination changed during publication"))
+                    } else if let Some(backup) = &backup {
+                        std::fs::rename(backup, path)
+                    } else if published {
+                        std::fs::remove_file(path)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(rollback) = result {
+                        let recovery = backup.map_or_else(String::new, |p| format!(" (previous file kept at {})", p.display()));
+                        rollback_errors.push(format!("{}: {rollback}{recovery}", path.display()));
+                    }
+                }
+                return if rollback_errors.is_empty() {
+                    Err(error)
+                } else {
+                    Err(io::Error::other(format!("{error}; rollback failed: {}", rollback_errors.join(", "))))
+                };
+            }
+        }
+        for (_, _, backup, _) in changes {
+            if let Some(backup) = backup {
+                std::fs::remove_file(&backup)
+                    .map_err(|error| io::Error::other(format!("export published; could not remove backup {}: {error}", backup.display())))?;
+            }
+        }
+        return Ok(());
+    }
     let mut created = Vec::new();
     for (path, data) in files.iter().map(Path::new).zip(data) {
         let result = (|| -> io::Result<_> {
@@ -388,7 +444,7 @@ impl<'a> Placer<'a> {
                 }
                 let replace = exact.is_some() || o.conflict == Conflict::Overwrite;
                 if let Some(write_export_group) = self.disk.write_export_group
-                    && (!replace || original.is_some())
+                    && (!replace || original.is_some() || !e.sidecars.is_empty())
                 {
                     let main = match &original {
                         Some((path, len)) => ExportData::Original { path, len: *len },

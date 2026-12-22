@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json, value::RawValue};
 
-use super::{Server, response};
+use super::{Server, error, response};
 use crate::backend::ProgressHook;
 
 enum Input {
@@ -278,7 +278,7 @@ impl Server {
         let mut reported: Option<Instant> = None;
         Some(Box::new(move |done, total, name| {
             for _ in 0..QUEUE_FRAMES {
-                if closed || lock(&wire.deferred).len() >= QUEUE_FRAMES {
+                if closed {
                     break;
                 }
                 if wire.failed.load(Ordering::Acquire) {
@@ -294,7 +294,14 @@ impl Server {
                         break;
                     }
                     Ok(Input::Oversized) => {
-                        lock(&wire.deferred).push_back(Input::Oversized);
+                        let mut deferred = lock(&wire.deferred);
+                        if deferred.len() < QUEUE_FRAMES {
+                            deferred.push_back(Input::Oversized);
+                        } else {
+                            drop(deferred);
+                            let reply = error(Value::Null, -32600, "request exceeds 1 MiB");
+                            let _ = wire.out.send(Some(reply.to_string()));
+                        }
                         continue;
                     }
                     Ok(Input::OutputFailed) => {
@@ -317,6 +324,7 @@ impl Server {
                 match msg.get("method").and_then(Value::as_str) {
                     Some("notifications/cancelled") if msg.get("id").is_none() && msg["params"]["requestId"] == id => {
                         suppress.store(true, Ordering::Relaxed);
+                        return false;
                     }
                     Some("ping")
                         if msg.get("id").is_some_and(|i| i.is_string() || i.is_number())
@@ -324,7 +332,27 @@ impl Server {
                     {
                         let _ = wire.out.send(Some(response(msg["id"].clone(), json!({})).to_string()));
                     }
-                    _ => lock(&wire.deferred).push_back(Input::Line(Ok(line))),
+                    _ => {
+                        let mut deferred = lock(&wire.deferred);
+                        if deferred.len() < QUEUE_FRAMES {
+                            deferred.push_back(Input::Line(Ok(line)));
+                        } else {
+                            drop(deferred);
+                            let busy = |msg: &Value| {
+                                let id = msg.get("id")?;
+                                Some(error(id.clone(), -32000, "server busy with an export"))
+                            };
+                            let reply = if let Some(batch) = msg.as_array() {
+                                let replies: Vec<_> = batch.iter().filter_map(busy).collect();
+                                (!replies.is_empty()).then_some(Value::Array(replies))
+                            } else {
+                                busy(&msg)
+                            };
+                            if let Some(reply) = reply {
+                                let _ = wire.out.send(Some(reply.to_string()));
+                            }
+                        }
+                    }
                 }
             }
             if suppress.load(Ordering::Relaxed) || wire.failed.load(Ordering::Acquire) {
@@ -360,9 +388,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slow_export_backpressures_forty_pipelined_calls_in_order() {
+    fn slow_export_bounds_pipelined_calls_and_accepts_cancellation() {
         let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
-        let (out, _replies) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
+        let (out, replies) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
         let wire = Wire {
             inbox: Arc::new(Mutex::new(Some(rx))),
             out,
@@ -386,14 +414,21 @@ mod tests {
             tx.send(request(id)).unwrap();
         }
         assert!(progress(1, 2, ""));
-        assert!(matches!(tx.try_send(request(2 * QUEUE_FRAMES + 1)), Err(std::sync::mpsc::TrySendError::Full(_))));
+        for id in QUEUE_FRAMES + 1..=2 * QUEUE_FRAMES {
+            let reply: Value = serde_json::from_str(&replies.try_recv().unwrap().unwrap()).unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32000);
+        }
+        tx.try_send(Input::Line(Ok(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":0}}).to_string()))).unwrap();
+        for id in 34..=40 {
+            tx.try_send(request(id)).unwrap();
+        }
+        assert!(!progress(1, 2, ""));
+        assert!(server.suppress.load(Ordering::Relaxed));
 
-        for id in 1..=40 {
+        for id in (1..=QUEUE_FRAMES).chain(34..=40) {
             let deferred = lock(&wire.deferred).pop_front();
             let input = deferred.unwrap_or_else(|| lock(&wire.inbox).as_ref().unwrap().try_recv().unwrap());
-            if (QUEUE_FRAMES + 1..=40 - QUEUE_FRAMES).contains(&id) {
-                tx.try_send(request(id + QUEUE_FRAMES)).unwrap();
-            }
             let Input::Line(Ok(line)) = input else { panic!("expected queued request {id}") };
             let reply: Value = serde_json::from_str(&server.handle_line(&line).unwrap()).unwrap();
             assert_eq!(reply["id"], id);
