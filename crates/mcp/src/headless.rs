@@ -95,11 +95,11 @@ impl Headless {
         if ids.is_empty() {
             return Err("no photo selected".into());
         }
-        let dir = p.get("dir").and_then(Value::as_str).unwrap_or("").trim();
+        let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
         let to = Destination { dir: dir.to_string(), exact: exact.map(str::to_string) };
         // Refuse an invalid target before reserving Apple Photos.
         to.validate(ids.len())?;
-        if exact.is_none() && dir.is_empty() && opts.destination_mode != DestinationMode::SameAsOriginal {
+        if exact.is_none() && dir.trim().is_empty() && opts.destination_mode != DestinationMode::SameAsOriginal {
             return Err("export requires an output directory (`dir`) or `destinationMode: sameAsOriginal`".into());
         }
         let write = &mut lightcraft_engine::export::write_file;
@@ -419,14 +419,22 @@ mod tests {
     #[test]
     fn batch_export_requires_a_directory_and_refuses_an_exact_path() {
         let dir = std::env::temp_dir().join(format!("lc-mcp-export-destination-{}", std::process::id()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
         let path = dir.join("single.png");
         let mut h = Headless::demo();
         let ids: Vec<_> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
         let err = h.call("app.export", json!({"ids": ids, "path": path, "dir": dir, "longEdge": 32})).unwrap_err();
         assert!(err.contains("exact export path"), "{err}");
         assert_eq!(dir.read_dir().unwrap().count(), 0);
-        std::fs::remove_dir(&dir).unwrap();
+        assert!(std::fs::remove_dir(&dir).is_ok());
 
         let err = h.call("app.export", json!({"ids": ids, "dir": "  ", "longEdge": 32})).unwrap_err();
         assert!(err.contains("requires an output directory"), "{err}");
@@ -465,13 +473,16 @@ mod tests {
         }
         std::fs::remove_file(source.join("missing.png")).unwrap();
 
-        let r = h.call("app.export", json!({"ids": ids, "dir": output.to_string_lossy(), "longEdge": 32, "format": "png"})).unwrap();
-        let files = r["files"].as_array().unwrap();
-        assert_eq!(files.len(), 3, "{r}");
-        assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("missing.png")), "{r}");
-        assert!(r.get("error").is_none(), "{r}");
-        assert!(output.join("before.png").is_file(), "{r}");
-        assert!(output.join("after.png").is_file(), "{r}");
+        for format in ["png", "original"] {
+            let output = output.join(format);
+            let r = h.call("app.export", json!({"ids": ids, "dir": output.to_string_lossy(), "longEdge": 32, "format": format})).unwrap();
+            let files = r["files"].as_array().unwrap();
+            assert_eq!(files.len(), 3, "{r}");
+            assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("missing.png")), "{r}");
+            assert!(r.get("error").is_none(), "{r}");
+            assert!(output.join("before.png").is_file(), "{r}");
+            assert!(output.join("after.png").is_file(), "{r}");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

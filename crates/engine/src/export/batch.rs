@@ -1,6 +1,6 @@
 use super::ExportOptions;
 use super::place::{Disk, Placer};
-use super::prepare::{Destination, Exported, PreparedExport};
+use super::prepare::{BatchOutput, Destination, PreparedExport};
 
 /// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
 /// `write`. `disk` tells whether a path is taken, and whether two paths are one file. The conflict
@@ -52,6 +52,7 @@ pub(super) fn run_batch_with(
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
     placer.single = items.len() == 1;
+    let stream = placer.disk.write_export_group.is_some();
     if lanes <= 1 || items.len() <= 1 {
         for (i, item) in items.into_iter().enumerate() {
             if !progress(i, &item.file_name) {
@@ -59,7 +60,8 @@ pub(super) fn run_batch_with(
             }
             let (photo, name, guard, source_dir, subfolder) =
                 (item.photo, item.file_name.clone(), item.guard.clone(), item.source_dir.clone(), item.subfolder.clone());
-            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, run_gated(item))?;
+            let _permit = crate::memory::export_gate().acquire(item.batch_weight(stream));
+            placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, run_item(item, stream))?;
         }
         return Ok(std::mem::take(&mut placer.out));
     }
@@ -68,6 +70,7 @@ pub(super) fn run_batch_with(
         lane: std::sync::Mutex::new(Lane { items: items.into_iter().map(Some).collect(), next: 0, placed: 0, stop: false, done: Default::default() }),
         cv: std::sync::Condvar::new(),
         ahead: lanes,
+        stream,
     };
     std::thread::scope(|sc| {
         // stops the lanes however this thread leaves the scope: a panic in `progress` or the placer
@@ -85,7 +88,7 @@ pub(super) fn run_batch_with(
                 if !progress(i, &name) {
                     break;
                 }
-                let e = queue.result(i);
+                let (e, _permit) = queue.result(i);
                 placer.place(photo, name, source_dir.as_deref(), Some(&subfolder), &guard, e)?;
             }
             Ok::<_, String>(())
@@ -104,22 +107,22 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// Run one photo's export holding its working memory from [`crate::memory::export_gate`]; a panic
-/// becomes that photo's error, not the batch's end.
-fn run_gated(item: PreparedExport) -> Result<Exported, String> {
-    let _held = crate::memory::export_gate().acquire(item.weight);
+/// Run one photo's export, converting a panic into a per-photo error.
+fn run_item(item: PreparedExport, stream: bool) -> Result<BatchOutput, String> {
     let what = format!("exporting {}", item.file_name);
-    crate::guard::catch(&what, || item.run()).and_then(|r| r)
+    crate::guard::catch(&what, || item.run_for_batch(stream)).and_then(|r| r)
 }
 
 /// The photos of a batch shared by its lanes: each lane takes the next one, at most
-/// [`Queue::ahead`] past the last placed. That bounds the finished files waiting in memory for
-/// their turn too (their working memory is given back to the gate as soon as they are encoded).
+/// [`Queue::ahead`] past the last placed. Reserve in batch order and hold through placement.
 struct Queue {
     lane: std::sync::Mutex<Lane>,
     cv: std::sync::Condvar,
     ahead: usize,
+    stream: bool,
 }
+
+type HeldResult = (Result<BatchOutput, String>, Option<crate::memory::Permit<'static>>);
 
 struct Lane {
     items: Vec<Option<PreparedExport>>,
@@ -128,7 +131,7 @@ struct Lane {
     /// Photos handed to the placer so far.
     placed: usize,
     stop: bool,
-    done: std::collections::HashMap<usize, Result<Exported, String>>,
+    done: std::collections::HashMap<usize, HeldResult>,
 }
 
 impl Lane {
@@ -149,7 +152,7 @@ impl Queue {
         self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn finish(&self, i: usize, r: Result<Exported, String>) {
+    fn finish(&self, i: usize, r: HeldResult) {
         self.lock().done.insert(i, r);
         self.cv.notify_all();
     }
@@ -158,25 +161,25 @@ impl Queue {
     fn work(&self) {
         loop {
             let mut l = self.lock();
-            let (i, item) = loop {
+            let (i, item, permit) = loop {
                 if l.stop || l.next >= l.items.len() {
                     return;
                 }
                 if l.next < l.placed.saturating_add(self.ahead) {
-                    match l.take_next() {
-                        Some(t) => break t,
-                        None => return,
-                    }
+                    let Some(item) = l.items[l.next].as_ref() else { return };
+                    let Some(permit) = crate::memory::export_gate().try_acquire(item.batch_weight(self.stream)) else { return };
+                    let Some((i, item)) = l.take_next() else { return };
+                    break (i, item, permit);
                 }
                 l = self.wait(l);
             };
             drop(l);
-            self.finish(i, run_gated(item));
+            self.finish(i, (run_item(item, self.stream), Some(permit)));
         }
     }
 
     /// Photo `i`'s result, waiting for it; run here when no lane has started it yet.
-    fn result(&self, i: usize) -> Result<Exported, String> {
+    fn result(&self, i: usize) -> HeldResult {
         let mut l = self.lock();
         loop {
             if let Some(r) = l.done.remove(&i) {
@@ -187,10 +190,12 @@ impl Queue {
             }
             if l.next == i {
                 let Some((_, item)) = l.take_next() else {
-                    return Err("export: photo missing from the batch".into());
+                    return (Err("export: photo missing from the batch".into()), None);
                 };
+                // No later photo can hold a permit while this photo is first in line.
+                let permit = crate::memory::export_gate().acquire(item.batch_weight(self.stream));
                 drop(l);
-                self.finish(i, run_gated(item));
+                self.finish(i, (run_item(item, self.stream), Some(permit)));
                 l = self.lock();
                 continue;
             }

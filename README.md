@@ -45,6 +45,7 @@
 <p align="center">
   <a href="https://getartcraft.com/apps/lightcraft"><b>LightCraft on getartcraft.com</b></a> ·
   <a href="docs/web.md#try-the-browser-demo">Build the browser demo</a> ·
+  <a href="docs/gaps.md#raw-corpus-decode-report">RAW camera coverage</a> ·
   <a href="https://getartcraft.com/">ArtCraft</a> ·
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>

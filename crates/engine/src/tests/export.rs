@@ -719,6 +719,32 @@ fn original_export_refuses_a_source_that_grew_after_preparation() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn original_above_the_memory_budget_reaches_the_streaming_writer() {
+    use crate::export::{Destination, Disk, ExportData, export_batch};
+    let (mut s, id, dir, source, _) = library_with_jpeg("large-original-export");
+    let len = crate::memory::budget() as u64 + 1;
+    std::fs::OpenOptions::new().write(true).open(&source).unwrap().set_len(len).unwrap();
+    let to = Destination { dir: dir.join("out").to_string_lossy().into_owned(), exact: None };
+    let options = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let canonical_source = std::fs::canonicalize(&source).unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let streamed = |paths: &[String], data: &[ExportData<'_>], _: bool| {
+        assert!(paths[0].ends_with("IMG_1.jpg"));
+        assert!(
+            matches!(&data[0], ExportData::Original { path, len: size } if std::fs::canonicalize(path).unwrap() == canonical_source && *size == len)
+        );
+        assert!(matches!(&data[1], ExportData::Bytes(xmp) if !xmp.is_empty()));
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    };
+    let disk = Disk { write_export_group: Some(&streamed), ..Disk::native() };
+    let files = export_batch(&mut s, &[id], &options, &to, &mut |_, _| panic!("buffered write"), disk).unwrap();
+    assert_eq!(files[0]["bytes"], len);
+    assert_eq!(calls.into_inner(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Issue #93: exporting into the photo's own folder as `{name}` with "Overwrite" replaced the
 /// original with the re-encoded render. It is refused now, whatever the policy or exact path.
 #[test]

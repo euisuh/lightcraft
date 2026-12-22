@@ -11,6 +11,14 @@ and [ROADMAP.md](../ROADMAP.md) if they move.
 Hours are Opus 5.5 agent wall-clock hours (see [target-app-parity.md](target-app-parity.md#how-hours-are-calibrated)).
 `B` marks a gap that blocks **beta**.
 
+## RAW corpus decode report
+
+Run `cargo xtask corpus --download` to fetch the pinned test files, then run
+`cargo xtask corpus --raw-report > raw-coverage.json`. Each sample is marked
+`decoded`, `missing`, or `failed`. Successful rows include the camera make and
+model when available, plus the sensor dimensions. This measures decode coverage
+of the pinned samples. Color accuracy and lens-profile coverage need separate checks.
+
 ## Ranked
 
 | # | Gap | Evidence | User impact | Hours | Doc |

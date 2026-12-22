@@ -26,6 +26,9 @@ pub struct Exported {
     pub limit_quality: Option<u8>,
 }
 
+/// An encoded result, or original path and prepared length when the host can stream it.
+pub(super) type BatchOutput = (Exported, Option<(String, u64)>);
+
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
 pub fn output_size(p: &lightcraft_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
     let (w, h) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
@@ -79,6 +82,7 @@ const LOCATIONS_UNREADABLE: &str = "the location is removed because locations.js
 const LOCATIONS_INCOMPLETE: &str = "the location is removed because some saved locations couldn't be read, so which are private isn't known; check the saved locations on the Map view, then Keep This List (map.locations.confirm)";
 
 enum Work {
+    Failed(String),
     Render(Box<RenderWork>),
     /// [`ExportFormat::Original`] (the file's bytes + an XMP sidecar) or [`ExportFormat::Dng`] (the
     /// raw data re-encoded as a lossless DNG with the edits in its XMP).
@@ -314,13 +318,38 @@ fn prepare_guarded(
         let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
         // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
         let decode_weight = if dng.is_some() { full_px.saturating_mul(6) } else { 0 };
-        let max_bytes = crate::read_file::MAX_MEDIA_BYTES.min(crate::memory::budget().saturating_sub(decode_weight) as u64);
         let read = session.media.file_bytes.clone();
-        let file_size = if read.is_some() { p.file_size } else { std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len() };
-        if file_size > max_bytes {
-            return Err(format!("{path}: {file_size} bytes exceeds the export memory limit ({max_bytes} bytes)"));
-        }
+        let file_size = if read.is_some() {
+            p.file_size
+        } else {
+            match std::fs::metadata(path) {
+                Ok(meta) => meta.len(),
+                Err(error) => {
+                    return Ok(PreparedExport {
+                        photo: id,
+                        file_name,
+                        source_dir,
+                        subfolder,
+                        work: Work::Failed(format!("{path}: {error}")),
+                        guard,
+                        weight: 0,
+                    });
+                }
+            }
+        };
         let weight = (file_size as usize).saturating_add(decode_weight);
+        let max_bytes = if dng.is_some() {
+            let out = if o.resize.is_some() { output_size(p, o) } else { (p.width as usize, p.height as usize) };
+            if let Some(why) = too_big_for_memory(out, full_px, weight, crate::memory::total_ram()) {
+                return Err(format!("{path}: {why}"));
+            }
+            crate::read_file::MAX_MEDIA_BYTES
+        } else {
+            crate::read_file::MAX_MEDIA_BYTES.min(crate::memory::budget() as u64)
+        };
+        if dng.is_some() && file_size > max_bytes {
+            return Err(format!("{path}: {file_size} bytes exceeds the export input limit ({max_bytes} bytes)"));
+        }
         let work = Work::File {
             path: path.clone(),
             read,
@@ -465,9 +494,37 @@ impl PreparedExport {
         })?
     }
 
+    pub(super) fn batch_weight(&self, stream: bool) -> usize {
+        if stream && matches!(self.work, Work::File { read: None, dng: None, remove_location: false, .. }) {
+            // Only the XMP is retained. The placer copies the original a buffer at a time.
+            return 1 << 20;
+        }
+        self.weight
+    }
+
+    pub(super) fn run_for_batch(self, stream: bool) -> Result<BatchOutput, String> {
+        if stream && let Work::File { path, read: None, max_bytes, packet, dng: None, size, remove_location: false, .. } = self.work {
+            return Ok((
+                Exported {
+                    file_name: self.file_name,
+                    bytes: Vec::new(),
+                    width: size.0,
+                    height: size.1,
+                    sidecars: vec![("xmp", packet.into_bytes())],
+                    gpu_fallback: None,
+                    location_removed: None,
+                    limit_quality: None,
+                },
+                Some((path, max_bytes)),
+            ));
+        }
+        self.run().map(|result| (result, None))
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
+            Work::Failed(error) => Err(error),
             Work::Render(w) => {
                 let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
                 let result = job.run();
@@ -493,6 +550,7 @@ impl PreparedExport {
                 })
             }
             Work::File { path, read, max_bytes, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+                let max_bytes = if dng.is_none() { max_bytes.min(crate::memory::budget() as u64) } else { max_bytes };
                 let bytes = match &read {
                     Some(r) => r(&path)?,
                     None => crate::read_file::read_regular(&path, max_bytes).map_err(|e| format!("{path}: {e}"))?,

@@ -359,7 +359,7 @@ impl ExportOptions {
                 "ids" => {
                     let ok = v.as_array().is_some_and(|a| a.iter().all(|x| x.is_u64()));
                     if !ok {
-                        return Err(bad(format!("`{k}` must be an array of photo ids")));
+                        return Err(bad(format!("`{k}` must be an array of photo ids (whole numbers)")));
                     }
                 }
                 _ => return Err(bad(unknown_key("parameter", k, &known))),

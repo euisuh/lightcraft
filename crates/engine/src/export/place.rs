@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
-use super::prepare::{Destination, Exported};
+use super::prepare::{BatchOutput, Destination};
 
 /// Write an exported or rendered file on disk: its folder is created if needed, and the file is
 /// replaced atomically ([`lightcraft_catalog::safe_file::write_atomic_nosync`]: a temp file
@@ -25,15 +25,47 @@ pub fn write_file_durable(path: &str, bytes: &[u8]) -> Result<(), String> {
 /// never replaced. Screenshots of an initially absent path use this instead of the overwriting
 /// writer.
 pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
-    write_file_new_open(Path::new(path), bytes).map(|_| ()).map_err(|e| format!("{path}: {e}"))
+    let write = || {
+        let path = Path::new(path);
+        create_parent(path)?;
+        lightcraft_catalog::safe_file::write_new_unique_open(&mut std::iter::once(path.to_path_buf()), bytes)
+    };
+    write().map(|_| ()).map_err(|e| format!("{path}: {e}"))
 }
 
-fn write_file_new_open(path: &Path, bytes: &[u8]) -> io::Result<(std::path::PathBuf, std::fs::File)> {
+fn create_parent(path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    lightcraft_catalog::safe_file::write_new_unique_open(&mut std::iter::once(path.to_path_buf()), bytes)
+    Ok(())
 }
+
+/// Content handed to the host's export group writer.
+pub enum ExportData<'a> {
+    Bytes(&'a [u8]),
+    Original { path: &'a str, len: u64 },
+}
+
+impl ExportData<'_> {
+    /// Write the content to a staging file. A byte count change aborts publication.
+    pub fn write_to(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        use io::Read;
+        match self {
+            Self::Bytes(bytes) => out.write_all(bytes),
+            Self::Original { path, len } => {
+                let input = crate::read_file::open_regular(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+                if input.metadata()?.len() != *len || io::copy(&mut input.take(len.saturating_add(1)), out)? != *len {
+                    return Err(io::Error::other(format!("{path}: original file size changed since preparation")));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Host writer for the complete export group in destination order. The final argument permits
+/// replacing existing files. A host can use [`ExportData::write_to`] to stream an original.
+pub type WriteExportGroup<'a> = dyn Fn(&[String], &[ExportData<'_>], bool) -> io::Result<()> + Send + Sync + 'a;
 
 /// What an export asks of the disk it writes to ([`run_batch`](super::run_batch)).
 #[derive(Clone, Copy)]
@@ -44,7 +76,8 @@ pub struct Disk<'a> {
     /// `sunset.jpg` is the `Sunset.jpg` written before; on one that doesn't tell Unicode forms
     /// apart (APFS, HFS+), a decomposed `Café.jpg` is the composed one.
     pub same_file: &'a dyn Fn(&str, &str) -> bool,
-    pub(super) create_new: bool,
+    /// Optional host writer for streaming originals and publishing with create-new semantics.
+    pub write_export_group: Option<&'a WriteExportGroup<'a>>,
 }
 
 impl Disk<'static> {
@@ -61,12 +94,12 @@ impl Disk<'static> {
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
             same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
         }
-        Disk { exists: &exists, same_file: &same_file, create_new: false }
+        Disk { exists: &exists, same_file: &same_file, write_export_group: None }
     }
 
     /// The native export writer, with atomic create-new for numbered and skipped destinations.
     pub fn native_writer() -> Disk<'static> {
-        Disk { create_new: true, ..Self::native() }
+        Disk { write_export_group: Some(&write_export_group), ..Self::native() }
     }
 }
 
@@ -76,17 +109,27 @@ impl<'a> Disk<'a> {
         fn never(_: &str, _: &str) -> bool {
             false
         }
-        Disk { exists, same_file: &never, create_new: false }
+        Disk { exists, same_file: &never, write_export_group: None }
     }
 }
 
-/// Publish a file group with create-new semantics. Remove only files this attempt created.
-fn write_group_new<'a>(files: &[String], bytes: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
+/// Publish a native export group. On create-new failure, remove only files this attempt created.
+pub fn write_export_group(files: &[String], data: &[ExportData<'_>], replace: bool) -> io::Result<()> {
     use lightcraft_catalog::safe_file::names_handle;
     let mut created = Vec::new();
-    for (path, data) in files.iter().map(Path::new).zip(bytes) {
-        match write_file_new_open(path, data) {
-            Ok(file) => created.push(file),
+    for (path, data) in files.iter().map(Path::new).zip(data) {
+        let result = (|| -> io::Result<_> {
+            create_parent(path)?;
+            let fill = &mut |out: &mut dyn io::Write| data.write_to(out);
+            if replace {
+                lightcraft_catalog::safe_file::write_atomic_nosync_with(path, fill)?;
+                return Ok(None);
+            }
+            lightcraft_catalog::safe_file::write_new_unique_open_with(&mut std::iter::once(path.to_path_buf()), fill, None).map(Some)
+        })();
+        match result {
+            Ok(Some(file)) => created.push(file),
+            Ok(None) => {}
             Err(error) => {
                 for (path, file) in created {
                     if names_handle(&path, &file) {
@@ -127,7 +170,7 @@ pub(super) struct Placer<'a> {
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
-    disk: Disk<'a>,
+    pub(super) disk: Disk<'a>,
     stop_on_error: bool,
 }
 
@@ -294,13 +337,13 @@ impl<'a> Placer<'a> {
         source_dir: Option<&str>,
         subfolder: Option<&str>,
         guard: &crate::originals::OriginalGuard,
-        e: Result<Exported, String>,
+        e: Result<BatchOutput, String>,
     ) -> Result<(), String> {
         use serde_json::json;
         // an exact file path needs no folder
         let dir = if self.to.exact.is_some() && self.single { Ok(String::new()) } else { self.folder_for(&name, source_dir, subfolder) };
         let (o, exists) = (self.o, self.disk.exists);
-        let (dir, e) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
+        let (dir, (e, original)) = match dir.and_then(|dir| e.map(|e| (dir, e))) {
             Ok(v) => v,
             Err(err) if self.stop_on_error => return Err(err),
             Err(err) => {
@@ -343,11 +386,18 @@ impl<'a> Placer<'a> {
                     }
                     guard.check(Path::new(f))?;
                 }
-                let bytes = std::iter::once(e.bytes.as_slice()).chain(e.sidecars.iter().map(|(_, bytes)| bytes.as_slice()));
-                if self.disk.create_new && exact.is_none() && o.conflict != Conflict::Overwrite {
-                    match write_group_new(&files, bytes) {
+                let replace = exact.is_some() || o.conflict == Conflict::Overwrite;
+                if let Some(write_export_group) = self.disk.write_export_group
+                    && (!replace || original.is_some())
+                {
+                    let main = match &original {
+                        Some((path, len)) => ExportData::Original { path, len: *len },
+                        None => ExportData::Bytes(&e.bytes),
+                    };
+                    let data = std::iter::once(main).chain(e.sidecars.iter().map(|(_, bytes)| ExportData::Bytes(bytes))).collect::<Vec<_>>();
+                    match write_export_group(&files, &data, replace) {
                         Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        Err(error) if !replace && error.kind() == io::ErrorKind::AlreadyExists => {
                             if o.conflict == Conflict::Unique {
                                 continue;
                             }
@@ -357,6 +407,7 @@ impl<'a> Placer<'a> {
                         Err(error) => return Err(format!("{path}: {error}")),
                     }
                 } else {
+                    let bytes = std::iter::once(e.bytes.as_slice()).chain(e.sidecars.iter().map(|(_, bytes)| bytes.as_slice()));
                     for (dest, bytes) in files.iter().zip(bytes) {
                         (self.write)(dest, bytes)?;
                     }
@@ -376,7 +427,8 @@ impl<'a> Placer<'a> {
                     self.taken_folded.entry(fold_key(f)).or_default().push(f.clone());
                 }
                 self.taken.extend(files);
-                let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": e.bytes.len(), "sidecars": sidecars});
+                let bytes = original.as_ref().map_or(e.bytes.len() as u64, |(_, len)| *len);
+                let mut entry = json!({"path": path, "width": e.width, "height": e.height, "bytes": bytes, "sidecars": sidecars});
                 if let Some(why) = &e.gpu_fallback {
                     entry["gpuFallback"] = json!(why);
                 }

@@ -15,6 +15,7 @@ use crate::backend::ProgressHook;
 
 enum Input {
     Line(std::io::Result<String>),
+    Oversized,
     Closed,
     OutputFailed,
 }
@@ -35,12 +36,15 @@ const FRAME_BYTES: u64 = 1024 * 1024;
 const QUEUE_FRAMES: usize = 16;
 
 fn read_frame(input: &mut impl BufRead) -> std::io::Result<Option<String>> {
-    let mut line = String::new();
-    let len = input.take(FRAME_BYTES + 1).read_line(&mut line)?;
+    let mut line = Vec::new();
+    let len = input.take(FRAME_BYTES + 1).read_until(b'\n', &mut line)?;
     if len as u64 > FRAME_BYTES {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "MCP request exceeds 1 MiB"));
+        if !line.ends_with(b"\n") {
+            input.skip_until(b'\n')?;
+        }
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request exceeds 1 MiB"));
     }
-    Ok((len != 0).then_some(line))
+    String::from_utf8(line).map(|line| (len != 0).then_some(line)).map_err(std::io::Error::other)
 }
 
 fn read_input(mut input: impl BufRead, tx: SyncSender<Input>) {
@@ -53,6 +57,11 @@ fn read_input(mut input: impl BufRead, tx: SyncSender<Input>) {
                     }
                 }
                 Ok(None) => break Input::Closed,
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    if tx.send(Input::Oversized).is_err() {
+                        return;
+                    }
+                }
                 Err(error) => break Input::Line(Err(error)),
             }
         };
@@ -227,6 +236,13 @@ impl Server {
                     };
                     let line = match line {
                         Input::Line(line) => line?,
+                        Input::Oversized => {
+                            let reply = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request exceeds 1 MiB"}});
+                            wire.out
+                                .send(Some(reply.to_string()))
+                                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "MCP output closed"))?;
+                            continue;
+                        }
                         Input::Closed | Input::OutputFailed => return Ok(()),
                     };
                     if wire.failed.load(Ordering::Acquire) {
@@ -262,7 +278,7 @@ impl Server {
         let mut reported: Option<Instant> = None;
         Some(Box::new(move |done, total, name| {
             for _ in 0..QUEUE_FRAMES {
-                if closed {
+                if closed || lock(&wire.deferred).len() >= QUEUE_FRAMES {
                     break;
                 }
                 if wire.failed.load(Ordering::Acquire) {
@@ -276,6 +292,10 @@ impl Server {
                         lock(&wire.deferred).push_back(Input::Line(Err(error)));
                         closed = true;
                         break;
+                    }
+                    Ok(Input::Oversized) => {
+                        lock(&wire.deferred).push_back(Input::Oversized);
+                        continue;
                     }
                     Ok(Input::OutputFailed) => {
                         suppress.store(true, Ordering::Relaxed);
@@ -304,16 +324,7 @@ impl Server {
                     {
                         let _ = wire.out.send(Some(response(msg["id"].clone(), json!({})).to_string()));
                     }
-                    _ => {
-                        let mut deferred = lock(&wire.deferred);
-                        if deferred.len() == QUEUE_FRAMES {
-                            deferred.clear();
-                            deferred.push_back(Input::Line(Err(std::io::Error::other("too many pending MCP requests"))));
-                            suppress.store(true, Ordering::Relaxed);
-                            return false;
-                        }
-                        deferred.push_back(Input::Line(Ok(line)));
-                    }
+                    _ => lock(&wire.deferred).push_back(Input::Line(Ok(line))),
                 }
             }
             if suppress.load(Ordering::Relaxed) || wire.failed.load(Ordering::Acquire) {
@@ -349,12 +360,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_export_backpressures_forty_pipelined_calls_in_order() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
+        let (out, _replies) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
+        let wire = Wire {
+            inbox: Arc::new(Mutex::new(Some(rx))),
+            out,
+            failed: Arc::new(AtomicBool::new(false)),
+            deferred: Arc::new(Mutex::new(VecDeque::new())),
+        };
+        let mut server = Server::new(Box::new(crate::Headless::demo()));
+        server.wire = Some(wire.clone());
+        server.current = Some((json!(0), None));
+        let mut progress = server.progress_hook().unwrap();
+        let request = |id| {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"query_photos","arguments":{"limit":1}}});
+            Input::Line(Ok(request.to_string()))
+        };
+        for id in 1..=QUEUE_FRAMES {
+            tx.send(request(id)).unwrap();
+        }
+        assert!(progress(0, 2, ""));
+        for id in QUEUE_FRAMES + 1..=2 * QUEUE_FRAMES {
+            tx.send(request(id)).unwrap();
+        }
+        assert!(progress(1, 2, ""));
+        assert!(matches!(tx.try_send(request(2 * QUEUE_FRAMES + 1)), Err(std::sync::mpsc::TrySendError::Full(_))));
+
+        for id in 1..=40 {
+            let deferred = lock(&wire.deferred).pop_front();
+            let input = deferred.unwrap_or_else(|| lock(&wire.inbox).as_ref().unwrap().try_recv().unwrap());
+            if (QUEUE_FRAMES + 1..=40 - QUEUE_FRAMES).contains(&id) {
+                tx.try_send(request(id + QUEUE_FRAMES)).unwrap();
+            }
+            let Input::Line(Ok(line)) = input else { panic!("expected queued request {id}") };
+            let reply: Value = serde_json::from_str(&server.handle_line(&line).unwrap()).unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+        }
+    }
+
+    #[test]
     fn request_reader_rejects_an_oversized_frame() {
         let mut lines = vec![b' '; FRAME_BYTES as usize + 1];
-        lines.push(b'\n');
+        lines.extend_from_slice(b"\nnext\n");
         let mut input = lines.as_slice();
         assert_eq!(read_frame(&mut input).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(input, b"\n");
+        assert_eq!(read_frame(&mut input).unwrap().as_deref(), Some("next\n"));
     }
 
     #[test]

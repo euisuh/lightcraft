@@ -2318,7 +2318,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         };
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
         for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok((exported(bytes), None))).unwrap();
         }
         let out = std::mem::take(&mut placer.out);
         drop(placer);
@@ -2354,7 +2354,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         };
         let exists = |p: &str| p == "out/a.jpg";
         let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
-        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok((exported(), None))).unwrap();
         drop(placer);
         assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
     }
@@ -2379,7 +2379,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     };
     let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
-    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file, create_new: false }, false);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file, write_export_group: None }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
         let e = Exported {
             file_name: name.to_string(),
@@ -2391,7 +2391,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             location_removed: None,
             limit_quality: None,
         };
-        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok((e, None))).unwrap();
     }
     let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
     drop(placer);
@@ -2486,13 +2486,17 @@ fn on_a_disk_that_tells_unicode_forms_apart_composed_and_decomposed_names_stay_t
 
 #[test]
 fn a_sidecar_created_after_the_existence_check_is_never_replaced() {
-    let dir = std::env::temp_dir().join(format!("lc-export-sidecar-race-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = crate::tests::TestDir::new("export-sidecar-race");
     std::fs::write(dir.join("photo.xmp"), b"existing sidecar").unwrap();
     let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
     for conflict in [Conflict::Skip, Conflict::Unique] {
         let opts = ExportOptions { conflict, ..Default::default() };
-        let disk = Disk { exists: &|_| false, ..Disk::native_writer() };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let write_export_group = |paths: &[String], data: &[super::ExportData<'_>], replace| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            super::write_export_group(paths, data, replace)
+        };
+        let disk = Disk { exists: &|_| false, write_export_group: Some(&write_export_group), ..Disk::native() };
         let mut write = |_: &str, _: &[u8]| panic!("conflict policy used an overwriting writer");
         let mut placer = Placer::new(&opts, &to, &mut write, disk, true);
         let exported = Exported {
@@ -2505,13 +2509,13 @@ fn a_sidecar_created_after_the_existence_check_is_never_replaced() {
             location_removed: None,
             limit_quality: None,
         };
-        placer.place(lightcraft_catalog::PhotoId(1), "photo.jpg".into(), None, None, &Default::default(), Ok(exported)).unwrap();
+        placer.place(lightcraft_catalog::PhotoId(1), "photo.jpg".into(), None, None, &Default::default(), Ok((exported, None))).unwrap();
         assert_eq!(std::fs::read(dir.join("photo.xmp")).unwrap(), b"existing sidecar");
         assert!(!dir.join("photo.jpg").exists());
         assert_eq!(dir.join("photo-2.jpg").exists(), conflict == Conflict::Unique);
         assert_eq!(dir.join("photo-2.xmp").exists(), conflict == Conflict::Unique);
+        assert_eq!(calls.into_inner(), if conflict == Conflict::Unique { 2 } else { 1 });
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// The same on the disk the tests run on: a composed and a decomposed `Café.jpg` exported twice with Overwrite keep
@@ -2555,7 +2559,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 location_removed: None,
                 limit_quality: None,
             };
-            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok((e, None))).unwrap();
         }
         assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
         drop(placer);

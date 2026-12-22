@@ -889,10 +889,9 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
             None => app.session.after_export(&opts)?,
         };
         let w = app.services.write.as_mut().ok_or("no writer")?;
-        let disk = if app.services.native_export_writer {
-            lightcraft_engine::export::Disk::native_writer()
-        } else {
-            lightcraft_engine::export::Disk::native()
+        let disk = lightcraft_engine::export::Disk {
+            write_export_group: app.services.write_export_group.as_deref(),
+            ..lightcraft_engine::export::Disk::native()
         };
         let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), disk)?;
         let mut out = json!({"files": files});

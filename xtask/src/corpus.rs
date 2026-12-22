@@ -66,6 +66,34 @@ Tests that use a corpus skip cleanly when it is absent.
     ))
 }
 
+/// Decode the pinned local samples and report their status in manifest order.
+pub(crate) fn raw_report() -> Result<(), String> {
+    let dir = root().join("corpus/raw");
+    let rows: Vec<_> = RAW_SAMPLES.iter().map(|(name, _, digest)| raw_report_row(&dir, name, digest)).collect();
+    println!("{}", serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+fn raw_report_row(dir: &Path, name: &str, digest: &str) -> serde_json::Value {
+    use serde_json::json;
+    let path = dir.join(name);
+    if !path.exists() {
+        return json!({"sample": name, "status": "missing"});
+    }
+    let decoded = (|| {
+        if file_sha256(&path)? != digest {
+            return Err("sample checksum differs from the corpus manifest".to_string());
+        }
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        lightcraft_raw::decode(&bytes).map_err(|e| e.to_string())
+    })();
+    match decoded {
+        Ok(raw) => json!({"sample": name, "status": "decoded", "make": raw.metadata.make, "model": raw.metadata.model,
+            "width": raw.width, "height": raw.height}),
+        Err(error) => json!({"sample": name, "status": "failed", "error": error}),
+    }
+}
+
 /// Download each `(path, url, sha256)` of `files` under `dest` unless present, and check its SHA-256
 /// (a mismatch is deleted, so the next run downloads it again, and reported in `bad`).
 fn fetch_pinned(dest: &Path, files: &[(&str, &str, &str)], bad: &mut Vec<String>) -> Result<(), String> {
@@ -92,6 +120,16 @@ fn fetch_pinned(dest: &Path, files: &[(&str, &str, &str)], bad: &mut Vec<String>
 #[cfg(test)]
 mod corpus_tests {
     use super::{D750_COLORCHECKER, RAW_SAMPLES};
+
+    #[test]
+    fn raw_report_distinguishes_missing_and_invalid_samples() {
+        use super::raw_report_row;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(raw_report_row(dir, "absent-camera-sample.raw", "")["status"], "missing");
+        let row = raw_report_row(dir, "Cargo.toml", "");
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["error"], "sample checksum differs from the corpus manifest");
+    }
 
     #[test]
     fn every_sample_has_a_unique_name_and_a_sha256() {

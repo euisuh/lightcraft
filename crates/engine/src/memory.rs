@@ -178,6 +178,17 @@ impl WorkGate {
         Permit { gate: self, bytes }
     }
 
+    /// Reserve working memory immediately if it fits the gate.
+    pub(crate) fn try_acquire(&self, bytes: usize) -> Option<Permit<'_>> {
+        let mut g = self.lock();
+        let total = g.0.saturating_add(bytes as u128);
+        if g.0 > 0 && total > g.1 as u128 {
+            return None;
+        }
+        g.0 = total;
+        Some(Permit { gate: self, bytes })
+    }
+
     /// [`WorkGate::acquire`] that gives up, returning `None`, once `cancel` is set while waiting.
     pub fn acquire_unless(&self, bytes: usize, cancel: &std::sync::atomic::AtomicBool) -> Option<Permit<'_>> {
         use std::sync::atomic::Ordering;

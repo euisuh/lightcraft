@@ -368,18 +368,30 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
 /// Like [`write_new_unique`], also returns the verified file handle so a caller can track the
 /// file it created even if the name is reused later.
 pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<(PathBuf, File)> {
+    write_new_unique_open_with(candidates, &mut |w| w.write_all(data), Some(data))
+}
+
+/// Publish streamed content under the first free name and return its open handle.
+/// Pass the expected bytes when this file needs read-back verification.
+pub fn write_new_unique_open_with(
+    candidates: &mut dyn Iterator<Item = PathBuf>,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    verify: Option<&[u8]>,
+) -> io::Result<(PathBuf, File)> {
     let mut candidates = candidates.peekable();
     let Some(first) = candidates.peek().cloned() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
-    let (tmp, _, mut file) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    let (tmp, _, mut file) = write_temp(&first, true, false, fill)?;
     #[cfg(windows)]
     require_new_output_id(&tmp, &file)?;
     let r = (|| {
         // Kept (issue #134 point 4): these files replace raws (Convert / Copy as DNG) or become
         // library photos (merges). On a local disk the read usually comes from the cache, but on a
         // network volume it can go back to the server, and next to encoding a DNG it costs little.
-        if !same_content(&tmp, &mut file, data)? {
+        if let Some(data) = verify
+            && !same_content(&tmp, &mut file, data)?
+        {
             return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
         }
         for path in candidates.by_ref().take(100_000) {

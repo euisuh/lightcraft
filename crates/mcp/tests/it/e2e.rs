@@ -19,6 +19,20 @@ fn session(server: &mut Server, msgs: &[Value]) -> Vec<Value> {
     String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
+#[test]
+fn oversized_request_returns_an_error_and_next_request_succeeds() {
+    let mut input = vec![b' '; 1024 * 1024 + 1];
+    input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+    let mut out = Vec::new();
+    Server::new(Box::new(Headless::demo())).serve(Cursor::new(input), &mut out).unwrap();
+    let replies: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 2);
+    assert!(replies[0]["id"].is_null());
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    assert_eq!(replies[1]["id"], 1);
+    assert_eq!(replies[1]["result"], json!({}));
+}
+
 fn call(id: u64, name: &str, args: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})
 }

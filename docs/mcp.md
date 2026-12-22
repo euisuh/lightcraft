@@ -1,5 +1,8 @@
 # LightCraft MCP server
 
+Stdio accepts one JSON-RPC message per line, up to 1 MiB including the newline. An oversized
+request receives error `-32600` with a null ID. The server continues with the next line.
+
 `lightcraft-cli mcp` exposes LightCraft to AI agents through the
 [Model Context Protocol](https://modelcontextprotocol.io): newline-delimited JSON-RPC 2.0 over
 stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are accepted). The
