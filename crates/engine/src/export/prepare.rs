@@ -85,6 +85,7 @@ enum Work {
     File {
         path: String,
         read: Option<crate::merge::ByteReader>,
+        max_bytes: u64,
         packet: String,
         dng: Option<DngCompression>,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
@@ -312,10 +313,18 @@ fn prepare_guarded(
         };
         let dng = (o.format == ExportFormat::Dng).then_some(o.dng_compression);
         // the file's bytes; a DNG also decodes the raw data (16-bit samples) and writes it again
-        let weight = (p.file_size as usize).saturating_add(if dng.is_some() { full_px.saturating_mul(6) } else { 0 });
+        let decode_weight = if dng.is_some() { full_px.saturating_mul(6) } else { 0 };
+        let max_bytes = crate::read_file::MAX_MEDIA_BYTES.min(crate::memory::budget().saturating_sub(decode_weight) as u64);
+        let read = session.media.file_bytes.clone();
+        let file_size = if read.is_some() { p.file_size } else { std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len() };
+        if file_size > max_bytes {
+            return Err(format!("{path}: {file_size} bytes exceeds the export memory limit ({max_bytes} bytes)"));
+        }
+        let weight = (file_size as usize).saturating_add(decode_weight);
         let work = Work::File {
             path: path.clone(),
-            read: session.media.file_bytes.clone(),
+            read,
+            max_bytes: if session.media.file_bytes.is_some() { max_bytes } else { file_size },
             packet: crate::sidecar::with_look(
                 crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
                 crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
@@ -483,11 +492,14 @@ impl PreparedExport {
                     limit_quality,
                 })
             }
-            Work::File { path, read, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File { path, read, max_bytes, packet, dng, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 let bytes = match &read {
                     Some(r) => r(&path)?,
-                    None => std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
+                    None => crate::read_file::read_regular(&path, max_bytes).map_err(|e| format!("{path}: {e}"))?,
                 };
+                if bytes.len() as u64 > max_bytes {
+                    return Err(format!("{path}: exceeds the export memory limit ({max_bytes} bytes)"));
+                }
                 let Some(dng) = dng else {
                     // the file is copied byte for byte: refuse rather than leak a location it embeds
                     if remove_location {

@@ -44,7 +44,7 @@
 
 <p align="center">
   <a href="https://getartcraft.com/apps/lightcraft"><b>LightCraft on getartcraft.com</b></a> ·
-  <a href="docs/web.md#try-the-browser-demo">Try it in your browser</a> ·
+  <a href="docs/web.md#try-the-browser-demo">Build the browser demo</a> ·
   <a href="https://getartcraft.com/">ArtCraft</a> ·
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>
@@ -267,7 +267,7 @@ lightcraft --control 7980 ~/Pictures/trip
 - **MCP server.** `lightcraft-cli mcp` exposes the command registry to Claude (or any MCP client), alongside
   helpers for import, query, develop, render (returned as an image) and export. Masks have no helper of their own:
   create and edit them through `command_run` (e.g. `mask.add`). It runs headless, or attached
-  to the running app with screenshots, clicks and gestures. See [docs/mcp.md](docs/mcp.md).
+  to the running app with screenshots, clicks and gestures. [Replay a before-and-after edit](docs/mcp.md#replay-an-edit-on-the-demo-photos).
 
   ```sh
   cargo build --release -p lightcraft-cli
@@ -408,7 +408,8 @@ Install Rust 1.95 or newer, then build and launch LightCraft.
 ```sh
 git clone https://github.com/storytold/lightcraft
 cd lightcraft
-cargo run --release -p lightcraft
+cargo run --release -p lightcraft -- --memory  # generated demo photos, no library on disk
+cargo run --release -p lightcraft              # open your library
 ```
 
 ```sh
@@ -485,7 +486,7 @@ environment.systemPackages = [ pkgs.lightcraft ];           # home-manager: home
 ## How it's built
 
 An engine-first Cargo workspace of small, tested crates with enforced layering (`cargo xtask layers`): `geom`,
-`color`, `raster`, `tiff` → `raw`, `codecs`, `meta`, `develop` → `pipeline` → `catalog` → `engine` → `ui-egui`. The
+`color`, `raster` → `raw`, `codecs`, `meta`, `develop` → `pipeline` → `catalog` → `engine` → `ui-egui`. The
 egui frontend is one swappable crate; nothing below it knows a UI exists. `mcp` and the apps (`lightcraft`,
 `lightcraft-cli`) sit on top of `engine`.
 

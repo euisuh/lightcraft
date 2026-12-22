@@ -131,6 +131,8 @@ pub struct Services {
     pub write_new: Option<WriteFn>,
     /// Thread-safe writer: with it, UI-started exports run in the background (desktop only).
     pub write_shared: Option<SharedWrite>,
+    /// Exports write to the native filesystem and can publish with create-new semantics.
+    pub native_export_writer: bool,
     /// PNG encoder (the host links an image encoder; the UI crate stays codec-free).
     pub png: Option<PngEncode>,
     /// Show a file in the system file manager (desktop only).

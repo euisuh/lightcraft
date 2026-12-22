@@ -77,9 +77,14 @@ impl Headless {
         if !ExportOptions::has_size_param(p) {
             opts.resize = Some(Resize::long_edge(3000));
         }
-        let exact = p.get("path").and_then(Value::as_str);
-        let ids: Vec<_> = match p.get("ids").and_then(Value::as_array) {
-            Some(a) => a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect(),
+        let exact = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let ids: Vec<_> = match p.get("ids").filter(|v| !v.is_null()) {
+            Some(v) => v
+                .as_array()
+                .ok_or("app.export: `ids` must be a list of photo ids")?
+                .iter()
+                .map(|v| v.as_u64().map(PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
+                .collect::<Result<_, _>>()?,
             // like the desktop app: the selection (in grid order), else the given / active photo
             None if p.get("id").is_none() && self.session.selection.ids.len() > 1 => {
                 let sel: std::collections::HashSet<_> = self.session.selection.ids.iter().copied().collect();
@@ -87,11 +92,15 @@ impl Headless {
             }
             None => vec![self.photo_or_active(p)?],
         };
-        let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
+        if ids.is_empty() {
+            return Err("no photo selected".into());
+        }
+        let dir = p.get("dir").and_then(Value::as_str).unwrap_or("").trim();
         let to = Destination { dir: dir.to_string(), exact: exact.map(str::to_string) };
+        // Refuse an invalid target before reserving Apple Photos.
         to.validate(ids.len())?;
-        if ids.len() > 1 && dir.trim().is_empty() && opts.destination_mode != DestinationMode::SameAsOriginal {
-            return Err("a batch export requires an output directory (`dir`) or `destinationMode: sameAsOriginal`".into());
+        if exact.is_none() && dir.is_empty() && opts.destination_mode != DestinationMode::SameAsOriginal {
+            return Err("export requires an output directory (`dir`) or `destinationMode: sameAsOriginal`".into());
         }
         let write = &mut lightcraft_engine::export::write_file;
         // Add to Apple Photos: refused before anything is written when it can't be done
@@ -102,7 +111,7 @@ impl Headless {
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let files = run_batch(items, &opts, &to, write, lightcraft_engine::export::Disk::native(), stop_on_error, &mut |done, name| {
+        let files = run_batch(items, &opts, &to, write, lightcraft_engine::export::Disk::native_writer(), stop_on_error, &mut |done, name| {
             cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
             !cancelled
         })?;
@@ -421,6 +430,18 @@ mod tests {
 
         let err = h.call("app.export", json!({"ids": ids, "dir": "  ", "longEdge": 32})).unwrap_err();
         assert!(err.contains("requires an output directory"), "{err}");
+    }
+
+    #[test]
+    fn export_refuses_invalid_ids_and_missing_single_photo_destination() {
+        let mut h = Headless::demo();
+        let id = h.session.active().unwrap().0;
+        for (ids, why) in [(json!([]), "no photo selected"), (json!(["x"]), "whole numbers"), (json!([id, "7"]), "whole numbers")] {
+            let error = h.call("app.export", json!({"ids": ids, "longEdge": 32})).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+        let error = h.call("app.export", json!({"ids": [id], "path": "  ", "longEdge": 32})).unwrap_err();
+        assert!(error.contains("requires an output directory"), "{error}");
     }
 
     /// Issue #4714: a missing original in a headless export is reported per file, and later photos still export.

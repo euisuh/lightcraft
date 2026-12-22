@@ -234,6 +234,23 @@ fn mcp_over_stdio_sets_exposure_and_renders() {
     assert!(b > a + 10.0, "{a} → {b}");
 }
 
+#[test]
+fn documented_mcp_demo_exports_the_edit() {
+    let dir = tmp("documented-mcp-demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = Command::new(binary()).args(["mcp", "--demo"]).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(include_bytes!("../../../../docs/examples/mcp-demo.jsonl")).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    for id in 2..=4 {
+        let reply = replies.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    assert!(mean(&dir.join("after.png")) > mean(&dir.join("before.png")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Plain `mcp` with the suite's `AI-MCP` flag looks for the open window per call; with none open
 /// it still lists its tools (without starting the app) and offers `agent_folders`, which names the
 /// default agent folder and says the folders are not enforced. `--when-closed` belongs to that mode

@@ -156,9 +156,12 @@ fn presets_conflicts_and_subfolders() {
     assert_eq!((p["longEdge"].as_u64(), p["quality"].as_u64(), p.get("preset")), (Some(2048), Some(50), None));
     assert!(s.export_params(&json!({"preset": "nope"})).unwrap_err().contains("unknown export preset"));
     assert!(s.execute("export.savePreset", &json!({"name": "JPEG (Large)", "params": {}})).is_err(), "built-in names are reserved");
-    s.execute("export.savePreset", &json!({"name": "Web", "params": {"format": "png", "width": 64, "ids": [1], "dir": "/x"}})).unwrap();
+    s.execute("export.savePreset", &json!({"name": "Web", "params": {"format": "png", "width": 64, "id": 1, "ids": [1], "dir": "/x"}})).unwrap();
     let web = s.export_params(&json!({"preset": "Web"})).unwrap();
     assert_eq!(web, json!({"format": "png", "width": 64}), "targets are not part of a preset");
+    s.export_presets[0].params["id"] = json!(1);
+    assert_eq!(s.export_params(&json!({"preset": "Web"})).unwrap(), web, "ignore a stored legacy target");
+    assert_eq!(s.export_params(&json!({"preset": "Web", "id": 2})).unwrap()["id"], 2);
     s.execute("export.savePreset", &json!({"name": "web", "params": {"format": "webp"}})).unwrap();
     assert_eq!(s.export_presets.len(), 1, "same name (any case) replaces");
     s.execute("export.deletePreset", &json!({"name": "WEB"})).unwrap();
@@ -676,7 +679,44 @@ fn disk_batch(
     o: &ExportOptions,
     to: &crate::export::Destination,
 ) -> Result<Vec<serde_json::Value>, String> {
-    crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, crate::export::Disk::native())
+    crate::export::export_batch(s, &[id], o, to, &mut crate::export::write_file, crate::export::Disk::native_writer())
+}
+
+#[test]
+fn batch_export_refuses_an_exact_path_before_writing() {
+    use crate::export::{Destination, Disk, export_batch};
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let to = Destination { dir: "out".into(), exact: Some("out/one.png".into()) };
+    let mut write = |_: &str, _: &[u8]| panic!("invalid batch wrote a file");
+    let error = export_batch(&mut s, &ids, &ExportOptions::default(), &to, &mut write, Disk::with_exists(&|_| false)).unwrap_err();
+    assert!(error.contains("exact export path"), "{error}");
+}
+
+#[test]
+fn original_export_refuses_an_overlapping_sidecar() {
+    use crate::export::Destination;
+    let (mut s, id, dir, _source, _) = library_with_jpeg("overlapping-export-sidecar");
+    let path = dir.join("output.xmp");
+    let to = Destination { dir: String::new(), exact: Some(path.to_string_lossy().into_owned()) };
+    let o = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let error = disk_batch(&mut s, id, &o, &to).unwrap_err();
+    assert!(error.contains("destinations overlap"), "{error}");
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn original_export_refuses_a_source_that_grew_after_preparation() {
+    let (mut s, id, dir, source, original) = library_with_jpeg("growing-original-export");
+    let o = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let mut items = crate::export::prepare_batch(&mut s, &[id], &o).unwrap();
+    let mut grown = original;
+    grown.push(0);
+    std::fs::write(source, grown).unwrap();
+    let error = items.pop().unwrap().run().err().expect("the source grew beyond the reserved read size");
+    assert!(error.contains("bytes"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Issue #93: exporting into the photo's own folder as `{name}` with "Overwrite" replaced the

@@ -190,9 +190,11 @@ fn start_now(
     let row = guard.handle();
     // translated here: the language is the UI thread's, and the worker would show English
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
+    let native_export_writer = app.services.native_export_writer;
     let work = move || {
+        let disk = if native_export_writer { lightcraft_engine::export::Disk::native_writer() } else { lightcraft_engine::export::Disk::native() };
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-        let r = run_batch(items, &opts, &to, &mut w, lightcraft_engine::export::Disk::native(), false, &mut |done, name| {
+        let r = run_batch(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }

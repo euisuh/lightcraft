@@ -41,7 +41,37 @@ A malformed, incomplete, oversized or mismatched reply also closes the connectio
 an unknown outcome without resending. An idless `ok: false` with a string `error` is preserved
 as a pre-dispatch refusal (for example, too many control connections); the next call reconnects.
 
-Logs go to stderr; stdout carries only protocol messages.
+Logs go to stderr. Stdout carries only protocol messages. Normal stdio requests are limited to
+1 MiB per line. While an export is running, the server holds at most 16 deferred requests.
+If the deferred queue fills, the server cancels the export and closes the session.
+Files already exported remain on disk.
+
+## Replay an edit on the demo photos
+
+The example session exports the active demo photo, raises exposure by one stop, then exports it again.
+Run it from a fresh directory so the two output names are available:
+
+```sh
+cargo build --release -p lightcraft-cli
+repo="$PWD"
+demo="$(mktemp -d)"
+(cd "$demo" && "$repo/target/release/lightcraft-cli" mcp --demo < "$repo/docs/examples/mcp-demo.jsonl")
+```
+
+Compare `before.png` and `after.png` in the new directory. Each export reply includes the path and dimensions.
+The requests can also be used as a walkthrough for an MCP client. To connect Claude Desktop to the
+generated photos, add this entry to `claude_desktop_config.json` and restart the client:
+
+```json
+{
+  "mcpServers": {
+    "lightcraft-demo": {
+      "command": "/absolute/path/to/lightcraft-cli",
+      "args": ["mcp", "--demo"]
+    }
+  }
+}
+```
 
 ## Agents in the open window
 
@@ -145,8 +175,7 @@ string or integer ID, echoing that ID. Notifications, responses, null IDs and
 other methods do not get a startup reply. The CLI reads at most 1 MiB in
 total and waits up to two seconds for the newline-delimited request and
 the reply together. An incomplete request or a stalled pipe can leave the
-client with only the stderr diagnostic. These limits apply only to failed
-startup, not normal sessions.
+client with only the stderr diagnostic. The two-second timeout applies only to failed startup.
 
 For concurrent connections, use the loopback example above. Open the intended
 library once in the desktop app with `--control 7980` and replace the headless

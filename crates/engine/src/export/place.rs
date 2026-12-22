@@ -1,3 +1,6 @@
+use std::io;
+use std::path::Path;
+
 use super::ExportOptions;
 use super::options::{Conflict, DestinationMode};
 use super::prepare::{Destination, Exported};
@@ -22,11 +25,14 @@ pub fn write_file_durable(path: &str, bytes: &[u8]) -> Result<(), String> {
 /// never replaced. Screenshots of an initially absent path use this instead of the overwriting
 /// writer.
 pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<(), String> {
-    let p = std::path::Path::new(path);
-    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_file_new_open(Path::new(path), bytes).map(|_| ()).map_err(|e| format!("{path}: {e}"))
+}
+
+fn write_file_new_open(path: &Path, bytes: &[u8]) -> io::Result<(std::path::PathBuf, std::fs::File)> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
     }
-    lightcraft_catalog::safe_file::write_new(p, bytes).map_err(|e| format!("{path}: {e}"))
+    lightcraft_catalog::safe_file::write_new_unique_open(&mut std::iter::once(path.to_path_buf()), bytes)
 }
 
 /// What an export asks of the disk it writes to ([`run_batch`](super::run_batch)).
@@ -38,6 +44,7 @@ pub struct Disk<'a> {
     /// `sunset.jpg` is the `Sunset.jpg` written before; on one that doesn't tell Unicode forms
     /// apart (APFS, HFS+), a decomposed `Café.jpg` is the composed one.
     pub same_file: &'a dyn Fn(&str, &str) -> bool,
+    pub(super) create_new: bool,
 }
 
 impl Disk<'static> {
@@ -54,7 +61,12 @@ impl Disk<'static> {
             let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
             same_file_identity(a, b).unwrap_or_else(|| same_file(a, b))
         }
-        Disk { exists: &exists, same_file: &same_file }
+        Disk { exists: &exists, same_file: &same_file, create_new: false }
+    }
+
+    /// The native export writer, with atomic create-new for numbered and skipped destinations.
+    pub fn native_writer() -> Disk<'static> {
+        Disk { create_new: true, ..Self::native() }
     }
 }
 
@@ -64,8 +76,29 @@ impl<'a> Disk<'a> {
         fn never(_: &str, _: &str) -> bool {
             false
         }
-        Disk { exists, same_file: &never }
+        Disk { exists, same_file: &never, create_new: false }
     }
+}
+
+/// Publish a file group with create-new semantics. Remove only files this attempt created.
+fn write_group_new<'a>(files: &[String], bytes: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
+    use lightcraft_catalog::safe_file::names_handle;
+    let mut created = Vec::new();
+    for (path, data) in files.iter().map(Path::new).zip(bytes) {
+        match write_file_new_open(path, data) {
+            Ok(file) => created.push(file),
+            Err(error) => {
+                for (path, file) in created {
+                    if names_handle(&path, &file) {
+                        std::fs::remove_file(&path)
+                            .map_err(|cleanup| io::Error::other(format!("{error}; could not remove {}: {cleanup}", path.display())))?;
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
@@ -278,53 +311,65 @@ impl<'a> Placer<'a> {
         let dir = dir.as_str();
         // the exported file and its sidecars
         let group = |main: &str| std::iter::once(main.to_string()).chain(e.sidecars.iter().map(|(x, _)| sidecar_path(main, x))).collect::<Vec<_>>();
-        let path = match self.to.exact.as_deref().filter(|_| self.single) {
-            Some(p) => Ok(p.to_string()),
-            None => {
-                let path = join_path(dir, &e.file_name);
-                let (taken, folded, same_file) = (&self.taken, &self.taken_folded, self.disk.same_file);
-                // a name in another case or Unicode form is the batch's own file where the disk says
-                // it is that file (a disk that doesn't tell them apart); elsewhere it is another file
-                let in_batch = |main: &str| {
-                    group(main).iter().any(|p| taken.contains(p) || folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p))))
-                };
-                let on_disk = |main: &str| group(main).iter().any(|p| exists(p));
-                // a name an earlier photo of this batch took gets a number whatever the policy
-                // (a raw and the JPEG beside it, both named `{name}`): Overwrite and Skip are
-                // about files that were on disk before, never about the batch's own files
-                let clash = |main: &str| in_batch(main) || (o.conflict == Conflict::Unique && on_disk(main));
-                let free = if !clash(&path) {
-                    Ok(path.clone())
-                } else {
-                    let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
-                    let name = |n: usize| join_path(dir, &ext.map_or(format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")));
-                    (2..1_000_000).map(name).find(|p| !clash(p)).ok_or_else(|| format!("{path}: no free file name"))
-                };
-                match free {
-                    Ok(p) if o.conflict == Conflict::Skip && on_disk(&p) => {
-                        self.out.push(json!({"skipped": p}));
-                        return Ok(());
+        let exact = self.to.exact.as_deref().filter(|_| self.single);
+        let base = exact.map_or_else(|| join_path(dir, &e.file_name), str::to_string);
+        let (stem, ext) = e.file_name.rsplit_once('.').map_or((e.file_name.as_str(), None), |(a, b)| (a, Some(b)));
+        let end = if exact.is_some() { 2 } else { 1_000_000 };
+        let candidates = std::iter::once(base.clone())
+            .chain((2..end).map(|n| join_path(dir, &ext.map_or_else(|| format!("{stem}-{n}"), |x| format!("{stem}-{n}.{x}")))));
+        let (taken, folded, same_file) = (&self.taken, &self.taken_folded, self.disk.same_file);
+        let mut skipped = None;
+        let mut file = base.clone();
+        let written = (|| {
+            for path in candidates {
+                let files = group(&path);
+                if exact.is_none() {
+                    // A file already placed by this batch always gets a new name.
+                    if files.iter().any(|p| taken.contains(p) || folded.get(&fold_key(p)).is_some_and(|ours| ours.iter().any(|f| same_file(f, p)))) {
+                        continue;
                     }
-                    free => free,
+                    if o.conflict != Conflict::Overwrite && files.iter().any(|p| exists(p)) {
+                        if o.conflict == Conflict::Unique {
+                            continue;
+                        }
+                        skipped = Some(path);
+                        break;
+                    }
                 }
+                file = path.clone();
+                for (i, f) in files.iter().enumerate() {
+                    if files[..i].iter().any(|other| fold_key(other) == fold_key(f) || same_file(other, f)) {
+                        return Err(format!("{path}: export file and sidecar destinations overlap"));
+                    }
+                    guard.check(Path::new(f))?;
+                }
+                let bytes = std::iter::once(e.bytes.as_slice()).chain(e.sidecars.iter().map(|(_, bytes)| bytes.as_slice()));
+                if self.disk.create_new && exact.is_none() && o.conflict != Conflict::Overwrite {
+                    match write_group_new(&files, bytes) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            if o.conflict == Conflict::Unique {
+                                continue;
+                            }
+                            skipped = Some(path);
+                            break;
+                        }
+                        Err(error) => return Err(format!("{path}: {error}")),
+                    }
+                } else {
+                    for (dest, bytes) in files.iter().zip(bytes) {
+                        (self.write)(dest, bytes)?;
+                    }
+                }
+                let sidecars = files.iter().skip(1).cloned().collect::<Vec<_>>();
+                return Ok((path, files, sidecars));
             }
-        };
-        let file = path.clone().unwrap_or_else(|_| name.clone());
-        let write = &mut *self.write;
-        let written = path.and_then(|path| {
-            let files = group(&path);
-            // never over an original, whatever the conflict policy or the exact path said
-            for f in &files {
-                guard.check(std::path::Path::new(f))?;
-            }
-            write(&path, &e.bytes)?;
-            let mut sidecars = Vec::new();
-            for ((_, bytes), sc) in e.sidecars.iter().zip(files.iter().skip(1)) {
-                write(sc, bytes)?;
-                sidecars.push(sc.clone());
-            }
-            Ok((path, files, sidecars))
-        });
+            Err(format!("{base}: no free file name"))
+        })();
+        if let Some(path) = skipped {
+            self.out.push(json!({"skipped": path}));
+            return Ok(());
+        }
         match written {
             Ok((path, files, sidecars)) => {
                 for f in &files {

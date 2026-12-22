@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::export::{ExportPreset, builtin_presets};
+use crate::export::{ExportPreset, TARGET_PARAMS, builtin_presets};
 use crate::{Result, Session};
 
 impl Session {
@@ -57,6 +57,7 @@ impl Session {
         // a preset saved by another version may hold keys this one doesn't know: not the caller's typo
         let mut out = crate::export::ExportOptions::known_keys(&preset.params);
         if let (Some(o), Some(own)) = (out.as_object_mut(), p.as_object()) {
+            o.retain(|k, _| !TARGET_PARAMS.contains(&k.as_str()));
             for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
                 o.insert(k.clone(), v.clone());
             }
@@ -73,9 +74,6 @@ impl Session {
 fn list(s: &Session) -> Value {
     Value::Array(s.all_export_presets().into_iter().map(|(p, builtin)| json!({"name": p.name, "builtin": builtin, "params": p.params})).collect())
 }
-
-/// Params that describe a destination or a selection, not the export settings.
-const NOT_SETTINGS: &[&str] = &["ids", "path", "dir", "preset"];
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.savePreset";
@@ -99,7 +97,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     if let Some(o) = params.as_object_mut() {
-        o.retain(|k, _| !NOT_SETTINGS.contains(&k.as_str()));
+        o.retain(|k, _| !TARGET_PARAMS.contains(&k.as_str()));
     }
     // a preset that app.export would refuse is refused here, where the typo is on screen; without
     // `format`, its `bitDepth` is judged when it exports, against the format written then

@@ -340,6 +340,7 @@ fn services(
         write_new: None,
         // downloads happen on the main thread: exports run in the foreground on the web
         write_shared: None,
+        native_export_writer: false,
         png: Some(Box::new(|img: &lightcraft_raster::Rgba8| {
             lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &lightcraft_codecs::EncodeMeta::default()).unwrap_or_default()
         })),

@@ -5,7 +5,7 @@ compiled to WebAssembly and drawn with WebGL2 (eframe's `glow` backend).
 
 ## Try the browser demo
 
-After the first deployment, open the [fork's GitHub Pages demo](https://euisuh.github.io/lightcraft/).
+Run the demo locally with `cargo xtask web --serve`, then open the local address printed by the command.
 The demo opens generated photos in memory, so reloading clears the edits. The scripted exposure
 edit runs the app's own commands and prints its timing report in the browser console. You can
 also run both modes locally with [`?store=memory`](#what-works) or [`?bench`](#measuring).

@@ -269,6 +269,38 @@ fn export_tool_forwards_its_advertised_options() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn export_tool_preserves_lossless_jpeg_xl() {
+    use lightcraft_codecs::{DecodeOptions, decode};
+
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-jxl-export-{}", std::process::id()));
+    std::fs::create_dir(&base).unwrap();
+    let mut params = json!({
+        "path": base.join("tool.jxl"), "format": "jxl", "longEdge": 64, "quality": 25,
+        "jxlLossless": true, "jxlEffort": "fast", "jxlProgressive": true,
+    });
+    let result = call_tool(&mut b, "export", &params);
+    assert!(!result.is_error, "{result:?}");
+    let mut backend = Recorder(vec![]);
+    assert!(!call_tool(&mut backend, "export", &params).is_error);
+    let forwarded = &backend.0[0].1["params"];
+    for key in ["jxlLossless", "jxlEffort", "jxlProgressive"] {
+        assert_eq!(forwarded[key], params[key], "{key}");
+    }
+    params["path"] = json!(base.join("direct.jxl"));
+    b.call("app.export", params.clone()).unwrap();
+    params["path"] = json!(base.join("lossy.jxl"));
+    params["jxlLossless"] = json!(false);
+    b.call("app.export", params).unwrap();
+
+    let pixels = |name| decode(&std::fs::read(base.join(name)).unwrap(), DecodeOptions::default()).unwrap().image.data;
+    let tool = pixels("tool.jxl");
+    assert_eq!(tool, pixels("direct.jxl"));
+    assert_ne!(tool, pixels("lossy.jxl"));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lightcraft-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
