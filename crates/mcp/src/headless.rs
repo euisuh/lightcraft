@@ -70,7 +70,7 @@ impl Headless {
     /// (see `lightcraft_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
     /// With `path` and no `format`, the format follows the path's extension.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lightcraft_engine::export::{Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
+        use lightcraft_engine::export::{Destination, DestinationMode, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
@@ -88,32 +88,24 @@ impl Headless {
             None => vec![self.photo_or_active(p)?],
         };
         let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
+        let to = Destination { dir: dir.to_string(), exact: exact.map(str::to_string) };
+        to.validate(ids.len())?;
+        if ids.len() > 1 && dir.trim().is_empty() && opts.destination_mode != DestinationMode::SameAsOriginal {
+            return Err("a batch export requires an output directory (`dir`) or `destinationMode: sameAsOriginal`".into());
+        }
         let write = &mut lightcraft_engine::export::write_file;
         // Add to Apple Photos: refused before anything is written when it can't be done
         let after = self.session.after_export(&opts)?;
-        let warning = lightcraft_engine::export::subfolder_album_warning_for(
-            &self.session,
-            &opts,
-            &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
-            &ids,
-        );
+        let warning = lightcraft_engine::export::subfolder_album_warning_for(&self.session, &opts, &to, &ids);
         let items = prepare_batch(&mut self.session, &ids, &opts)?;
         let total = items.len();
         let stop_on_error = total == 1;
         let mut hook = self.progress.take();
         let mut cancelled = false;
-        let files = run_batch(
-            items,
-            &opts,
-            &Destination { dir: dir.to_string(), exact: exact.map(str::to_string) },
-            write,
-            lightcraft_engine::export::Disk::native(),
-            stop_on_error,
-            &mut |done, name| {
-                cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
-                !cancelled
-            },
-        )?;
+        let files = run_batch(items, &opts, &to, write, lightcraft_engine::export::Disk::native(), stop_on_error, &mut |done, name| {
+            cancelled = hook.as_mut().is_some_and(|h| !h(done, total, name));
+            !cancelled
+        })?;
         if !cancelled && let Some(hook) = hook.as_mut() {
             cancelled = !hook(total, total, "");
         }
@@ -413,6 +405,22 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_export_requires_a_directory_and_refuses_an_exact_path() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-destination-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("single.png");
+        let mut h = Headless::demo();
+        let ids: Vec<_> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        let err = h.call("app.export", json!({"ids": ids, "path": path, "dir": dir, "longEdge": 32})).unwrap_err();
+        assert!(err.contains("exact export path"), "{err}");
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+
+        let err = h.call("app.export", json!({"ids": ids, "dir": "  ", "longEdge": 32})).unwrap_err();
+        assert!(err.contains("requires an output directory"), "{err}");
     }
 
     /// Issue #4714: a missing original in a headless export is reported per file, and later photos still export.

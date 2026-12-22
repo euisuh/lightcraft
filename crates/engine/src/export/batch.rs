@@ -28,6 +28,7 @@ pub fn run_batch(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> Result<Vec<serde_json::Value>, String> {
+    to.validate(items.len())?;
     let lanes = export_parallelism(items.len());
     run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
 }

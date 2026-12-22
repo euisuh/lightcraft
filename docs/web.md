@@ -3,6 +3,19 @@
 `apps/lightcraft-web` runs the same egui UI as the desktop app (`crates/ui-egui`) in the browser,
 compiled to WebAssembly and drawn with WebGL2 (eframe's `glow` backend).
 
+## Try the browser demo
+
+After the first deployment, open the [fork's GitHub Pages demo](https://euisuh.github.io/lightcraft/).
+The demo opens generated photos in memory, so reloading clears the edits. The scripted exposure
+edit runs the app's own commands and prints its timing report in the browser console. You can
+also run both modes locally with [`?store=memory`](#what-works) or [`?bench`](#measuring).
+
+To host it on your fork, choose **GitHub Actions** under **Settings → Pages → Build and
+deployment** and run the **Browser demo** workflow manually for the first deployment. The
+workflow also runs when a stable release goes public. Allow release tags in the
+`github-pages` environment if its deployment rules restrict tags.
+[GitHub Pages setup](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+
 ## Build and run locally
 
 One-time setup:

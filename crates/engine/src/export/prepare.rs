@@ -585,6 +585,16 @@ pub struct Destination {
     pub exact: Option<String>,
 }
 
+impl Destination {
+    /// An exact path names one file, so it cannot be used with a batch.
+    pub fn validate(&self, photos: usize) -> Result<(), String> {
+        if self.exact.is_some() && photos != 1 {
+            return Err("an exact export path requires one photo; use `dir` for a batch".into());
+        }
+        Ok(())
+    }
+}
+
 /// What happens after an export has written its files (Lightroom's Post-Processing): nothing, or
 /// adding them to Apple Photos ([`ExportOptions::add_to_photos`]). Made by
 /// [`crate::Session::after_export`] before the export starts, so an export asking for something
@@ -710,6 +720,7 @@ pub fn export_batch(
     write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
+    to.validate(ids.len())?;
     let items = prepare_batch(session, ids, o)?;
     run_batch(items, o, to, write, disk, true, &mut |_, _| true)
 }

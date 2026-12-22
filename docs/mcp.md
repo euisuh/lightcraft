@@ -295,6 +295,9 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `export {path \| dir, id? \| ids?, format?, longEdge? \| shortEdge? \| width?/height? \| megapixels? \| percent?, dontEnlarge?, ppi?, quality?, colorSpace?, bitDepth?, watermark?, …}` | Full-quality render to `.png` / `.jpg` / `.tif` / `.webp` / `.avif` / `.jxl` (`jxlLossless`, `jxlEffort`, `jxlProgressive`); `format: "original"` copies the file + an XMP sidecar with the edits, `format: "dng"` writes raw photos as DNG with the edits embedded. No size param = 3000 px long edge; `longEdge: 0` = full size (cropped, native resolution); `width` + `height` fit either orientation (Lightroom's Dimensions); with `fit: "widthHeight"` they limit the width and the height as the photo stands (Width & Height); `dontEnlarge` defaults to true |
 | `agent_folders` | Where to open and save files: `read_folder` and `write_folder` (Settings › AI Agents, else `Documents/ArtCraft/Agents/LightCraft`), and `confined: false` (LightCraft doesn't hold an agent to them yet) |
 
+Use `path` for one photo. For a batch, supply `dir` or set `destinationMode` to
+`sameAsOriginal` to write each export beside its source.
+
 For rendered exports, `"watermark": {"text": "{title} — {caption}", "photoTags": true}`
 draws each photo’s own text. A plain string or an object without `photoTags: true` prints
 the text literally, including braces. In the Export dialog, **Insert…** turns on **Use photo tags**.

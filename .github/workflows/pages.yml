@@ -1,0 +1,64 @@
+name: Browser demo
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-demo
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+          path: craft-fonts
+          persist-credentials: false
+      - name: Build demo
+        env:
+          CRAFT_FONTS_DIR: craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: |
+          rustup target add wasm32-unknown-unknown
+          bash packaging/web/package.sh
+          # Publish the packaged site so its notices and font licences ship with it.
+          unzip -q dist/release/lightcraft-web-*.zip -d target/pages
+          site=(target/pages/lightcraft-web-*/)
+          test "${#site[@]}" -eq 1
+          for index in "${site[0]}"index.html*; do
+            mv "$index" "${index/index.html/app.html}"
+          done
+          cp packaging/web/demo.html "${site[0]}index.html"
+          mv "${site[0]}" target/browser-demo
+          for file in index.html app.html worker.js lightcraft_web.js lightcraft_web_bg.wasm; do
+            test -s "target/browser-demo/$file"
+          done
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: target/browser-demo
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy browser demo
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
